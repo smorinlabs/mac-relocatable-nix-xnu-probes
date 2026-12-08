@@ -1,62 +1,78 @@
 # mac-relocatable-nix-xnu-probes
 
-Empirical macOS/XNU probes evaluating the boundaries of Linux 7.3 BPF `binfmt_misc` and direct kernel `$ORIGIN` proposals on Apple Silicon (`arm64`).
+**Outcome:** Neither Linux 7.3 BPF-backed `binfmt_misc` nor direct kernel `$ORIGIN` expansion has a viable kernel equivalent on stock SIP-enabled macOS (`arm64`). Raw `execve()` probes confirm that XNU (the macOS kernel) rejects `$ORIGIN` and `@loader_path` in `#!` lines (`ENOENT`, `errno=2`), forbids recursive `#!` shebangs (`ENOEXEC`, `errno=8`), kills binaries that change `LC_LOAD_DYLINKER` (`SIGKILL`), and exposes no `binfmt_misc`, eBPF exec hook, or unprivileged mount namespaces. However, because macOS guarantees `/usr/lib/dyld` and `/bin/sh` at fixed system paths, pairing Experiment 1's `@loader_path` Mach-O relocation with a two-line pure-text `#!/bin/sh` relative trampoline relocates real Nix `bash` and `jq` scripts on stock macOS with zero kernel changes.
 
-Part of the [`smorinlabs/mac-relocatable-nix`](https://github.com/smorinlabs/mac-relocatable-nix) experiment series.
+This repository is Experiment 5 of five in the [`smorinlabs/mac-relocatable-nix`](https://github.com/smorinlabs/mac-relocatable-nix) series, which tests whether Linux relocatable-Nix strategies work on macOS.
 
-## Inspiration
+## Inspiration and Context
 
-This repository tests the macOS/XNU feasibility of the two newest Linux kernel proposals from Farid Zakaria's 2026 relocatable-Nix work:
+This repository tests the macOS feasibility of the two newest Linux kernel mechanisms from Farid Zakaria's 2026 relocatable-Nix work:
 
-1. **Linux 7.3 BPF-backed `binfmt_misc` (`B` + `L` loader substitution + `T` transparent dispatch):**
-   - Farid Zakaria's [*Linux kernel will support `$ORIGIN`, sort of*](https://fzakaria.com/2026/07/20/linux-kernel-will-support-origin-sort-of) (Jul 20, 2026)
-   - Linux 7.3 documentation: [binfmt_misc — BPF-backed handlers](https://docs.kernel.org/admin-guide/binfmt-misc.html#bpf-backed-handlers)
-   - [`NixOS/nixpkgs#587965`](https://github.com/NixOS/nixpkgs/pull/587965) — *nixos/binfmt: add relocatable executable support*
-   - [LWN: Bringing BPF to binfmt_misc](https://lwn.net/Articles/1086947/)
+1. **Linux 7.3 BPF-backed `binfmt_misc` (`B` handler type, `L` loader substitution, and `T` transparent dispatch):**
+   - [*Linux kernel will support `$ORIGIN`, sort of*](https://fzakaria.com/2026/07/20/linux-kernel-will-support-origin-sort-of) (July 20, 2026), Farid Zakaria's walkthrough of his collaboration with Linux VFS maintainer Christian Brauner.
+   - [Linux kernel `binfmt_misc` documentation (BPF-backed handlers)](https://docs.kernel.org/admin-guide/binfmt-misc.html#bpf-backed-handlers).
+   - [`NixOS/nixpkgs#587965`](https://github.com/NixOS/nixpkgs/pull/587965), Farid Zakaria's NixOS module pull request adding `boot.binfmt.relocatable.enable`.
+   - [LWN: *Bringing BPF to binfmt_misc*](https://lwn.net/Articles/1086947/).
 2. **Direct kernel VFS `$ORIGIN` expansion in `PT_INTERP` and `#!` shebangs:**
-   - Farid's [Jun 22, 2026 LKML RFC](https://lore.kernel.org/all/20260622043934.179879-1-farid.m.zakaria@gmail.com/)
-   - Alan Urmancheev's [`alurm/relocatable-shebangs`](https://github.com/alurm/relocatable-shebangs) and [TacoSprint 2026 write-up](https://alurm.github.io/blog/2026-06-26-tacosprint.html) (which also highlighted XNU's `bsd/kern/kern_exec.c` ban on recursive `#!` scripts)
+   - Farid Zakaria's [June 22, 2026 LKML RFC](https://lore.kernel.org/all/20260622043934.179879-1-farid.m.zakaria@gmail.com/) proposing `$ORIGIN` inside ELF `PT_INTERP`.
+   - Alan Urmancheev's [`alurm/relocatable-shebangs`](https://github.com/alurm/relocatable-shebangs) and [TacoSprint 2026 write-up](https://alurm.github.io/blog/2026-06-26-tacosprint.html), which also highlighted XNU's prohibition on recursive `#!` scripts in `bsd/kern/kern_exec.c`.
 
-## Approach
+## How the Experiment Works
 
-Using a small C raw-`execve` harness (`src/raw_exec.c`, avoiding shell fallback so exact kernel `errno` and signal values are captured) and a Mach-O `LC_LOAD_DYLINKER` patcher (`scripts/patch_dylinker.py`), this repository empirically tests:
+Shells such as `bash` and `/bin/sh` often fall back to executing a script themselves when `execve()` returns `ENOEXEC`, hiding the real kernel error. To capture exact XNU kernel `errno` and signal values without shell fallback, `src/raw_exec.c` invokes `execve()` directly in a child process and prints the raw failure code. `scripts/patch_dylinker.py` edits `LC_LOAD_DYLINKER` (the Mach-O dynamic linker header) and ad-hoc re-signs test binaries.
 
-- **Probe 5A:** XNU `#!` expansion of `$ORIGIN`, `${ORIGIN}`, `@loader_path`, `@executable_path`, and CWD-relative paths.
-- **Probe 5B:** XNU recursive `#!` behavior (`script2 -> #!script1 -> #!/bin/sh`).
-- **Probe 5C:** XNU behavior when `LC_LOAD_DYLINKER` is pointed to `@loader_path/dyld` or an alternate path `/tmp/fake_dyld`.
-- **Probe 5D & 5E:** Inspection of macOS kernel/OS surfaces (`binfmt_misc`, SIP via `csrutil`, Endpoint Security, `/etc/synthetic.conf`, unprivileged `chroot`).
-- **Probe 5F & Real Nix Matrix:** Comparing stock `#!/nix/store/...`, Linux-7.3-style `#!$ORIGIN/...`, and a stock-XNU pure-text `#!/bin/sh` relative trampoline paired with `@loader_path`-relocated real Nix `bash` and `jq` closures under `sandbox-exec` denying `file-read*` and `process-exec*` on `/nix/store`.
+The harnesses run six probes:
 
-## Running the Experiment
+- **Probe 5A:** Raw `execve()` on scripts whose `#!` lines use `$ORIGIN`, `${ORIGIN}`, `@loader_path`, `@executable_path`, or a bare relative path (`#!../../pkg-a/bin/macho_interp`) from both matching and unrelated working directories.
+- **Probe 5B:** Raw `execve()` on a one-level `#!` script versus a two-level recursive `#!` script (`outer.sh` -> `#!interp` -> `#!/bin/sh`).
+- **Probe 5C:** Raw `execve()` on Mach-O executables whose `LC_LOAD_DYLINKER` was patched to `@loader_path/dyld` or `/tmp/fake_dyld`.
+- **Probe 5D and 5E:** Read-only inspection of macOS OS surfaces: `/proc/sys/fs/binfmt_misc`, System Integrity Protection (`csrutil status`), Endpoint Security SDK headers, `/etc/synthetic.conf` (the root-configured APFS synthetic root file Nix uses to create `/nix`), and unprivileged `/usr/sbin/chroot`.
+- **Probe 5F and Real Nix Matrix:** Comparing stock `#!/nix/store/.../bin/bash`, Linux-7.3-style `#!$ORIGIN/.../bin/bash`, and a two-line pure-text `#!/bin/sh` relative trampoline pointing into `@loader_path`-relocated real Nix `bash` and `jq` closures under `sandbox-exec` (the macOS Seatbelt sandbox CLI) blocking both `file-read*` and `process-exec*` on `/nix/store`.
+
+The snippet below shows the exact two-line `#!/bin/sh` trampoline tested in Probe 5F and Real Nix 3.
+
+```sh
+#!/bin/sh
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+exec "$SELF_DIR/../../<hash>-bash-interactive/bin/bash" "$SELF_DIR/.script.real" "$@"
+```
+
+Reading: because `/bin/sh` is guaranteed to exist at a fixed system path on every macOS host, this trampoline resolves the store-relative Nix interpreter from any working directory and across arbitrary store moves with no compiled launcher binary.
+
+## Prerequisites and Verification
+
+- **XNU kernel probes (`synthetic/run_synthetic.sh`):** Requires only macOS Xcode Command Line Tools (`clang`, `codesign`, `xcrun`, and `python3`). Read-only against host configuration (`/etc/synthetic.conf` is inspected, never modified).
+- **Real Nix `#!` matrix (`real-nix/run_real_nix.sh`):** Additionally requires Nix and existing `jq` and `bash-interactive` packages in `/nix/store`.
+
+Run both harnesses with one command, or run either harness individually:
 
 ```bash
 ./run_all.sh
+./synthetic/run_synthetic.sh
+./real-nix/run_real_nix.sh
 ```
 
-Or run each harness individually:
-
-```bash
-./synthetic/run_synthetic.sh   # Runs Probes 5A-5F with Xcode Command Line Tools only
-./real-nix/run_real_nix.sh     # Runs the #! matrix against real copied Nix jq and bash closures
-```
+How success is observed: the command exits with status `0`, Probes 5A through 5C reproduce XNU's exact kernel rejections (`errno=2`, `errno=8`, and `signaled=9`), and Real Nix 3 prints `{"xnu_workaround":"sh-trampoline","bash":"5.3.3(1)-release"}` while Seatbelt blocks all reads and execs on `/nix/store`.
 
 ## Observed Results
 
-Measured on **macOS 27.2.1** (`Darwin 27.2.0`, Apple Silicon `arm64`, SIP enabled, `Nix 2.31.6`):
+All measurements below were observed on **macOS 27.2.1** (`Darwin 27.2.0`, Apple Silicon `arm64`, System Integrity Protection enabled, `Nix 2.31.6`). The table summarizes which kernel capabilities exist or are blocked on stock macOS.
 
-| Probe / Test Case | Outcome | Observed Kernel Behavior |
-|---|---|---|
-| **5A:** `#!$ORIGIN/...`, `#!${ORIGIN}/...`, `#!@loader_path/...`, `#!@executable_path/...` | **BLOCKED** | Raw `execve()` fails with `errno=2 (No such file or directory)` for all four tokens. |
-| **5A:** CWD-relative `#!../../pkg-a/bin/macho_interp` | **CWD-DEPENDENT** | Succeeds (`exited=0`) only when CWD matches the script's directory; fails with `errno=2 (ENOENT)` from any other directory. |
-| **5B:** Recursive `#!` (`script2 -> script1 -> /bin/sh`) | **BLOCKED** | Single-level `#!` exits `0`; 2-level `#!` fails raw `execve()` with `errno=8 (Exec format error)` (`ENOEXEC`), confirming XNU `bsd/kern/kern_exec.c` forbids recursive shebangs (unlike Linux, which allows 5 levels). |
-| **5C:** Alternate `LC_LOAD_DYLINKER` (`@loader_path/dyld` or `/tmp/fake_dyld`) | **BLOCKED** | Terminated immediately with `signaled=9 (Killed: 9)` — XNU hard-enforces `/usr/lib/dyld`. |
-| **5D & 5E:** Kernel surfaces (`binfmt_misc`, SIP, `synthetic.conf`, `chroot`, Endpoint Security) | **HARD WALL** | No `/proc/sys/fs/binfmt_misc`, no eBPF exec hook, no unprivileged namespaces, SIP enabled, unprivileged `chroot` fails with `Operation not permitted`, `/etc/synthetic.conf` (`nix`) is system-wide/root-only, and Endpoint Security requires root + an Apple-granted entitlement and only observes/authorizes `exec` without rewriting interpreters. |
-| **5F (Synthetic):** Pure-text `#!/bin/sh` relative trampoline | **PASS** (`exited=0`) | Runs from any CWD and survives moving the store (`mv store store-moved`). Recursive `#!` into the trampoline still fails with `errno=8 (ENOEXEC)`. |
-| **Real Nix 1:** Stock `#!/nix/store/.../bin/bash` under `sandbox-exec` blocking `/nix/store` | **FAIL** | Raw `execve()` fails with `errno=1 (Operation not permitted)`. |
-| **Real Nix 2:** Linux 7.3 style `#!$ORIGIN/.../bin/bash` on XNU | **FAIL** | Raw `execve()` fails with `errno=2 (No such file or directory)`. |
-| **Real Nix 3:** `#!/bin/sh` trampoline -> `@loader_path` Nix `bash` -> `@loader_path` Nix `jq` under `sandbox-exec` | **PASS** (`exit=0`) | Printed `{"xnu_workaround":"sh-trampoline","bash":"5.3.3(1)-release"}` while all reads and execs on `/nix/store` were kernel-blocked. |
+| Probe or test case | Expected on Linux 7.3 (with BPF handler) | Observed on macOS 27.2.1 (XNU) | Key evidence |
+|---|---|---|---|
+| **5A:** `#!$ORIGIN/...`, `#!${ORIGIN}/...`, `#!@loader_path/...`, `#!@executable_path/...` | Pass (`$ORIGIN` via BPF `script_origin`) | Blocked (`ENOENT`) | Raw `execve()` failed with `errno=2 (No such file or directory)` for all four tokens. |
+| **5A:** Bare relative `#!../../pkg-a/bin/macho_interp` | CWD-dependent | CWD-dependent | Exited `0` when CWD matched the script directory; failed with `errno=2 (No such file or directory)` from another CWD. |
+| **5B:** Recursive `#!` (`outer.sh` -> `#!interp` -> `#!/bin/sh`) | Pass (Linux allows 5 levels) | Blocked (`ENOEXEC`) | Single-level `#!` exited `0`; two-level `#!` failed raw `execve()` with `errno=8 (Exec format error)`. |
+| **5C:** Alternate `LC_LOAD_DYLINKER` (`@loader_path/dyld` or `/tmp/fake_dyld`) | Pass (`PT_INTERP` via BPF `L` flag) | Blocked (`SIGKILL`) | Both terminated with `signaled=9 (Killed: 9)` because XNU enforces `/usr/lib/dyld`. |
+| **5D and 5E:** Kernel surfaces (`binfmt_misc`, SIP, `synthetic.conf`, `chroot`, Endpoint Security) | `binfmt_misc` + unprivileged userns exist | Hard wall | No `/proc/sys/fs/binfmt_misc`; SIP enabled; unprivileged `chroot` failed with `Operation not permitted`; `/etc/synthetic.conf` contains `nix` (system-wide, root-only); Endpoint Security requires root and an Apple-granted entitlement and only observes or authorizes `exec` without rewriting interpreters. |
+| **5F (Synthetic):** Pure-text `#!/bin/sh` relative trampoline | Works | Pass (`exit=0`) | Ran from an unrelated CWD and survived moving the store (`mv store store-moved`). Recursive `#!` into the trampoline still failed with `errno=8 (Exec format error)`. |
+| **Real Nix 1:** Stock `#!/nix/store/.../bin/bash` under `sandbox-exec` blocking `/nix/store` | Fails without store | Fail (`EPERM`) | Raw `execve()` failed with `errno=1 (Operation not permitted)`. |
+| **Real Nix 2:** Linux-7.3-style `#!$ORIGIN/.../bin/bash` under `sandbox-exec` | Pass with BPF handler | Fail (`ENOENT`) | Raw `execve()` failed with `errno=2 (No such file or directory)`. |
+| **Real Nix 3:** `#!/bin/sh` trampoline invoking `@loader_path` Nix `bash` and `jq` under `sandbox-exec` | Works | Pass (`exit=0`) | Printed `{"xnu_workaround":"sh-trampoline","bash":"5.3.3(1)-release"}` while all reads and execs on `/nix/store` were blocked. |
 
-## Takeaways
+Reading: XNU blocks every kernel-level exec-hook path used by Linux 7.3, but macOS only needs a workaround for `#!` scripts because `/usr/lib/dyld` is already location-independent.
 
-- **Linux 7.3 BPF `binfmt_misc` and direct kernel `$ORIGIN` patches have no viable macOS equivalent** on stock SIP-enabled macOS: XNU is closed/SIP-protected, hard-enforces `/usr/lib/dyld`, has no `binfmt_misc` or eBPF exec hooks, and forbids recursive `#!`.
-- **However, macOS only needs a kernel mechanism for `#!`—not for `PT_INTERP`:** Because `/usr/lib/dyld` and `/bin/sh` are fixed system paths guaranteed to exist on every Mac, combining [`mac-relocatable-nix-macho-rpath`](https://github.com/smorinlabs/mac-relocatable-nix-macho-rpath) (`@loader_path` for Mach-O binaries) with either a 2-line `#!/bin/sh` trampoline (pure text, breaks recursive `#!`) or a compiled Mach-O launcher from [`mac-relocatable-nix-launcher`](https://github.com/smorinlabs/mac-relocatable-nix-launcher) (supports recursive `#!`) solves binary + script relocation on stock macOS with zero kernel changes.
+## Limits and Trade-Offs
+
+- **No recursive `#!` on `#!/bin/sh` trampolines:** If another script uses `#!/path/to/trampoline` as its interpreter, XNU fails with `errno=8 (Exec format error)`. When recursive `#!` support is required, use the compiled Mach-O launcher in [`smorinlabs/mac-relocatable-nix-launcher`](https://github.com/smorinlabs/mac-relocatable-nix-launcher) (`--scripts-only --no-lib-farm`) instead.
+- **SIP-disabled / custom-XNU hosts not tested:** All probes ran on stock macOS with SIP enabled (`csrutil status: enabled`), representing the realistic environment for macOS developers and CI/remote-build workers.
